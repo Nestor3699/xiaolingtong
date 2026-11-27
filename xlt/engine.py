@@ -438,6 +438,9 @@ class Engine:
             if kind in ("headless", "rpc"):
                 self._process(window, env, letter, env_path)
                 return
+            if kind == "agentapi":
+                self._agentapi(window, env, letter, env_path)
+                return
             self._touch(env_path, status="queued", last_error=f"不认识的投递方式 {kind}")
         except Exception as exc:
             self.log(f"投递失败 id={env.get('id')}：{exc.__class__.__name__}")
@@ -489,6 +492,74 @@ class Engine:
         else:
             self._touch(env_path, status="queued", last_error=f"http {code}")
 
+
+    def _agentapi(self, window: dict, env: dict, letter: str, env_path: Path) -> None:
+        secret = window.get("secret_file")
+        if not secret:
+            self._touch(env_path, status="queued", last_error="没有密钥文件")
+            self.log(f"agentapi 没发出 msg_id={env['id']}（没配置密钥文件）")
+            return
+        try:
+            creds = adapters.load_agy_secret(Path(secret))
+        except Exception:
+            self._touch(env_path, status="queued", last_error="密钥文件打不开或格式不对")
+            self.log(f"agentapi 没发出 msg_id={env['id']}（密钥文件打不开或格式不对）")
+            return
+        conv = creds.get("conversation_id") or window.get("conversation_id") or ""
+        addr = creds.get("ls_address") or ""
+        token = creds.get("csrf_token") or ""
+        if not conv or not addr or not token:
+            self._touch(env_path, status="queued", last_error="密钥文件里缺会话编号、地址或令牌")
+            self.log(f"agentapi 没发出 msg_id={env['id']}（密钥文件不完整）")
+            return
+        if not adapters.loopback_ls_address(addr):
+            self._touch(env_path, status="queued", last_error="会话地址不是本机")
+            self.log(f"agentapi 没发出 msg_id={env['id']}（会话地址不是本机）")
+            return
+        message = adapters.framed_letter(env, letter)
+        argv = ["agy", "agentapi", "send-message", conv, message]
+        shown = adapters.public_argv(argv)
+        self._touch(env_path, status="delivering", canonical_argv=shown)
+        child_env = os.environ.copy()
+        child_env["ANTIGRAVITY_LS_ADDRESS"] = addr
+        child_env["ANTIGRAVITY_CSRF_TOKEN"] = token
+        child_env["XLT_MSG_ID"] = env["id"]
+        child_env["XLT_WINDOW"] = window["window"]
+        workdir = window.get("workdir") or str(self.home.d("workdir", window["window"]))
+        Path(workdir).mkdir(parents=True, exist_ok=True)
+        timeout = int(window.get("timeout_s") or 120)
+        try:
+            proc = subprocess.run(
+                window.get("command") or argv,
+                capture_output=True,
+                timeout=timeout,
+                cwd=workdir,
+                env=child_env,
+            )
+        except FileNotFoundError:
+            self._touch(env_path, status="queued", last_error="找不到 agy 命令", canonical_argv=shown)
+            self.log(f"agentapi 找不到 agy 命令 id={env['id']}")
+            return
+        except subprocess.TimeoutExpired:
+            self._touch(env_path, status="queued", last_error="超时", canonical_argv=shown)
+            self.log(f"agentapi 超时 id={env['id']}")
+            return
+        except Exception:
+            self._touch(env_path, status="queued", last_error="agy 没在运行或连不上", canonical_argv=shown)
+            self.log(f"agentapi 失败 id={env['id']}（agy 没在运行或连不上）")
+            return
+        if proc.returncode != 0:
+            err = (proc.stderr or b"").decode("utf-8", errors="replace").lower()
+            if "connection refused" in err or "errno 111" in err or "connect" in err:
+                hint = "agy 没在运行或连不上"
+            else:
+                hint = f"agy 退出码 {proc.returncode}"
+            self._touch(env_path, status="queued", last_error=hint, canonical_argv=shown)
+            self.log(f"agentapi 失败 id={env['id']} {hint}")
+            return
+        self._touch(env_path, status="delivered", last_error=None, canonical_argv=shown)
+        self.log(f"agentapi 已送入会话 id={env['id']}")
+
     def _process(self, window: dict, env: dict, letter: str, env_path: Path) -> None:
         agent = window.get("agent") or ""
         delivery = window.get("delivery") or "headless"
@@ -496,12 +567,21 @@ class Engine:
         draft.parent.mkdir(parents=True, exist_ok=True)
         session_path = self.home.root / "sessions" / f"{agent}-{window['window']}"
         session = session_path.read_text(encoding="utf-8").strip() if session_path.exists() else None
-        argv = adapters.canonical_argv(agent, delivery, window["window"], draft, session or None)
+        prompt = adapters.framed_letter(env, letter)
+        argv = adapters.canonical_argv(
+            agent,
+            delivery,
+            window["window"],
+            draft,
+            session or None,
+            prompt=prompt,
+            conversation_id=window.get("conversation_id") or "",
+        )
         command = window.get("command") or argv
         if not command:
-            self._touch(env_path, status="queued", last_error="没有可执行的命令", canonical_argv=argv)
+            self._touch(env_path, status="queued", last_error="没有可执行的命令", canonical_argv=adapters.public_argv(argv))
             return
-        self._touch(env_path, status="delivering", canonical_argv=argv)
+        self._touch(env_path, status="delivering", canonical_argv=adapters.public_argv(argv))
         child_env = os.environ.copy()
         child_env["XLT_MSG_ID"] = env["id"]
         child_env["XLT_WINDOW"] = window["window"]
@@ -513,10 +593,11 @@ class Engine:
         if delivery == "rpc":
             self._rpc(window, env, letter, command, workdir, child_env, env_path)
             return
+        stdin = b"" if adapters.is_agy(agent) else adapters.stdin_bytes(agent, env, letter)
         try:
             proc = subprocess.run(
                 command,
-                input=adapters.stdin_bytes(agent, env, letter),
+                input=stdin,
                 capture_output=True,
                 timeout=timeout,
                 cwd=workdir,

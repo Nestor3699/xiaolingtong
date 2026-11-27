@@ -73,6 +73,7 @@ xlt register --agent pi --window main --delivery extension
 xlt register --agent codex --window desktop --delivery popup --workdir ~/.xlt/workdir/codex
 xlt register --agent deepseek --window duty --delivery headless --workdir ~/.xlt/workdir/dsh
 xlt register --agent grok-bot --window default --delivery webhook --secret-file ~/.xlt/secrets/grokbot.webhook
+xlt register --agent antigravity --window main --delivery agentapi
 xlt route default claude-code/main
 xlt route add --type ask --to claude-code/duty
 ```
@@ -99,6 +100,33 @@ key=crsr_...
 | DeepSeek | `dsh --profile headless --approval-policy never -`（有会话 id 才加 `--session-id`）。不往 `dsh web` 那个网页会话里推 |
 | Codex 桌面版 | 默认弹窗 + `codex://new?prompt=` 预填，人自己点发送。中文稍长就改成复制，状态是「待手动处理」。`codex exec` 只在窗口登记成 headless 时用，默认不自动转 |
 | Grok Bot | `POST` 一个只有 `{"msg_id":"..."}` 的 JSON，请求头 `Authorization: Bearer <密钥>`。正文留在本机 |
+| Antigravity CLI（`agy`）注入会话 `agentapi` | 在已经打开的 `agy` 会话里登记窗口。通讯员调用 `agy agentapi send-message <会话编号> <信纸>`，令牌和本机地址只放在子进程环境里。空闲会话会开一轮新的对话，忙碌的会话会在下一步读到这封信。 |
+| Antigravity 值班 `headless` / `rpc` | `agy -p <信纸>` 一次性回答；或 `agy --input-format stream-json --output-format stream-json` 常驻，每行是 `{"event":"user","message":{"content":"..."}}`。信纸都带同样的来自行和不可信声明。 |
+
+## Antigravity CLI（`agy`）怎么接到小灵通
+
+Nes 现在用的是命令行里的 `agy`。推荐做法是把信注入到已经打开的会话（`agentapi`），不用另开一个无头进程。
+
+1. 先照常打开一个 `agy` 会话（里面会有 `ANTIGRAVITY_LS_ADDRESS`、`ANTIGRAVITY_CSRF_TOKEN`、`ANTIGRAVITY_CONVERSATION_ID`）。
+2. **在这个会话里**跑一行（`agy` 也可以写成 `antigravity`；有环境变量时 `--delivery agentapi` 可以省略）：
+
+```bash
+xlt register --agent antigravity --window main --delivery agentapi
+```
+
+3. 这一步会把令牌写进 `~/.xlt/secrets/antigravity-main.json`，权限 `0600`，只有你自己能读。`windows.json`、状态页和日志里都不会出现令牌。
+4. 每次新开一个 `agy` 会话，地址和令牌都会变。在新会话里把上面那条命令再跑一次，就会更新绑定。
+5. 可选：`xlt route default antigravity/main`，把默认收信窗口指过来。
+
+值班（没开着会话、要它自己跑）时，改用：
+
+```bash
+xlt register --agent antigravity --window duty --delivery headless
+# 或
+xlt register --agent antigravity --window duty --delivery rpc
+```
+
+`agy` 若退出、连不上或返回非 0，通讯员不会跟着崩，信还在收信箱，状态会记成投递失败（错误信息里不会带令牌）。
 
 pi 扩展在实测版上改了一处：`xlt_reply` 接受正式编号（中间有连字符），并调用本机 `xlt reply`，不自己写回信文件。
 

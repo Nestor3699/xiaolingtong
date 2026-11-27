@@ -34,6 +34,7 @@ LABELS = {
     "receiving": "正在收附件",
     "receipt_stored": "已送达",
     "receipt_read": "已读",
+    "agentapi": "注入会话",
 }
 
 
@@ -1723,7 +1724,7 @@ def render(snap: dict) -> str:
         win_rows.append(
             f"{_tr('win:' + str(window.get('ref') or ''))}"
             f"<td>{_esc(window['ref'])}</td>"
-            f"<td>{_esc(window['delivery'])}</td>"
+            f"<td>{_esc(label(window['delivery']))}</td>"
             f"<td>{_esc(window['liveness'])}</td>"
             f"<td>{_esc(window['queued'])}</td>"
             f"<td>{_esc(window['generation'])}</td>"

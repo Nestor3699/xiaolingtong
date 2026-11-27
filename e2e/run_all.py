@@ -24,6 +24,7 @@ SUITE = [
     ("auto_trust_e2e", "自动信任与证书"),
     ("trust_grant_e2e", "信任与授权"),
     ("pi_reply_e2e", "pi 回信"),
+    ("agy_e2e", "Antigravity CLI（agy）：登记、注入会话、值班/常驻、失败不泄漏令牌"),
     ("panel_render_e2e", "状态页文案、图标、侧栏底部，不显示正文"),
     ("panel_live_e2e", "状态页原地更新、不整页刷新"),
     ("panel_stale_e2e", "开着的旧页面遇到升级后的通讯员：样式跟着更新，布局不乱"),

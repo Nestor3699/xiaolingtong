@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import shlex
 import sys
@@ -97,10 +98,13 @@ def main(argv=None) -> int:
     reg = sub.add_parser("register", help="登记收信窗口。同名再登记 = 接管")
     reg.add_argument("--agent", required=True)
     reg.add_argument("--window", required=True)
-    reg.add_argument("--delivery", required=True, choices=["channel", "popup", "extension", "headless", "rpc", "webhook"])
+    reg.add_argument("--delivery", choices=["channel", "popup", "extension", "headless", "rpc", "webhook", "agentapi"],
+                      help="antigravity（别名 agy）在会话环境齐全时默认 agentapi")
     reg.add_argument("--desc", default="")
     reg.add_argument("--workdir", default="")
     reg.add_argument("--secret-file", default="")
+    reg.add_argument("--conversation-id", default="", help="Antigravity 会话编号；不写就用环境变量 ANTIGRAVITY_CONVERSATION_ID")
+    reg.add_argument("--ls-address", default="", help="Antigravity 本机服务地址；不写就用环境变量 ANTIGRAVITY_LS_ADDRESS")
     reg.add_argument("--command", default="", help="替换默认命令，测试用。不写就用方案里的命令")
     reg.add_argument("--timeout", type=int, default=120)
     reg.add_argument("--max-url-chars", type=int, default=1800)
@@ -294,29 +298,74 @@ def cmd_done(home: Home, args) -> int:
 
 
 def cmd_register(home: Home, args) -> int:
+    from xlt import adapters
+
     home.ensure()
     windows = load_windows(home)
     existing = find_window(home, args.window)
-    if args.adopt and existing is None and args.delivery not in ("channel", "extension"):
-        print("adopt 只能接管已经存在的窗口，或者新建 channel / extension。不能顺手新建 headless、webhook、popup。", file=sys.stderr)
+    agent = adapters.normalize_agent(args.agent)
+    delivery = args.delivery
+    if adapters.is_agy(agent) and not delivery:
+        delivery = "agentapi"
+    if not delivery:
+        print("请指定 --delivery。", file=sys.stderr)
         return 1
+    if args.adopt and existing is None and delivery not in ("channel", "extension"):
+        print("adopt 只能接管已经存在的窗口，或者新建 channel / extension。不能顺手新建 headless、webhook、popup、agentapi。", file=sys.stderr)
+        return 1
+
+    secret_file = args.secret_file
+    conversation_id = ""
+    if delivery == "agentapi":
+        if not adapters.is_agy(agent):
+            print("投递方式 agentapi 只用于 antigravity（agy）。", file=sys.stderr)
+            return 1
+        conversation_id = (args.conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+        ls_address = (args.ls_address or os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+        csrf_token = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+        if not conversation_id or not ls_address or not csrf_token:
+            print(
+                "登记 Antigravity 会话需要本机地址、会话编号和令牌。"
+                "请在已经打开的 agy 会话里运行：xlt register --agent antigravity --window main"
+                "（会读取 ANTIGRAVITY_LS_ADDRESS、ANTIGRAVITY_CONVERSATION_ID、ANTIGRAVITY_CSRF_TOKEN）。"
+                "也可以显式传入 --conversation-id 和 --ls-address；令牌只从环境变量读，不要写在命令行或 windows.json 里。",
+                file=sys.stderr,
+            )
+            return 1
+        if not adapters.loopback_ls_address(ls_address):
+            print("Antigravity 的本机服务地址只接受 127.0.0.1、localhost 或 ::1。", file=sys.stderr)
+            return 1
+        if existing and existing.get("secret_file") and not args.secret_file:
+            secret_file = existing["secret_file"]
+        if not secret_file:
+            secret_file = str(adapters.agy_secret_path(home, args.window))
+        try:
+            adapters.save_agy_secret(Path(secret_file), ls_address, csrf_token, conversation_id)
+        except OSError:
+            print("没法写入密钥文件。", file=sys.stderr)
+            return 1
+
     generation = int((existing or {}).get("generation") or 0) + 1
     record = {
-        "agent": args.agent,
+        "agent": agent,
         "window": args.window,
-        "delivery": args.delivery,
+        "delivery": delivery,
         "desc": args.desc,
         "workdir": args.workdir,
-        "secret_file": args.secret_file,
+        "secret_file": secret_file,
         "registered": (existing or {}).get("registered") or now_iso(),
         "generation": generation,
         "state": "ok",
         "max_unreplied": 3,
         "timeout_s": args.timeout,
     }
+    if conversation_id:
+        record["conversation_id"] = conversation_id
+    if adapters.is_agy(agent) and not record["desc"]:
+        record["desc"] = "Antigravity CLI"
     if args.command:
         record["command"] = shlex.split(args.command)
-    if args.delivery == "popup":
+    if delivery == "popup":
         record["popup"] = {"max_url_chars": args.max_url_chars, "fallback_headless_after_min": 0}
         if not record["workdir"]:
             record["workdir"] = str(home.d("workdir", "codex"))
@@ -327,9 +376,11 @@ def cmd_register(home: Home, args) -> int:
     (home.inbox / args.window).mkdir(parents=True, exist_ok=True)
     (home.outbox / args.window).mkdir(parents=True, exist_ok=True)
     if existing:
-        print(f"已接管 {args.agent}/{args.window}（第 {generation} 次）。未送达的信重新排队：{moved} 封。")
+        print(f"已接管 {agent}/{args.window}（第 {generation} 次）。未送达的信重新排队：{moved} 封。")
     else:
-        print(f"已登记 {args.agent}/{args.window}，投递方式 {args.delivery}。")
+        print(f"已登记 {agent}/{args.window}，投递方式 {delivery}。")
+    if delivery == "agentapi":
+        print(f"会话绑定已写入密钥文件（仅本人可读）。下次开新的 agy 会话，在里面再跑一次同一条命令即可更新。")
     return 0
 
 
