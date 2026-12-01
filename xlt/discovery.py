@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import random
 import socket
@@ -19,6 +20,11 @@ from xlt.store import Home, load_cache, load_config, load_directory, member_by_n
 ONLINE_LIMIT = 10
 SKEW_SECONDS = 120
 PACKET_MAX = 4096
+STALE_ADDR_ERRNOS = {errno.EADDRNOTAVAIL, getattr(errno, "WSAEADDRNOTAVAIL", 10049)}
+
+
+def _is_stale_addr_error(exc: OSError) -> bool:
+    return exc.errno in STALE_ADDR_ERRNOS
 
 
 def broadcast_addresses(ip: str) -> list[str]:
@@ -29,18 +35,20 @@ def broadcast_addresses(ip: str) -> list[str]:
 
 
 class Discovery(threading.Thread):
-    def __init__(self, home: Home, log, on_peer, on_trust=None):
+    def __init__(self, home: Home, log, on_peer, on_trust=None, on_ip_refresh=None):
         super().__init__(name="xlt-discovery", daemon=True)
         self.home = home
         self.log = log
         self.on_peer = on_peer
         self.on_trust = on_trust
+        self.on_ip_refresh = on_ip_refresh
         self.cfg = load_config(home)
         self.stop = threading.Event()
         self.sock: socket.socket | None = None
         self.boot_id = uuid.uuid4().hex[:8]
         self.seq = 0
         self.seq_lock = threading.Lock()
+        self._send_lock = threading.Lock()
         self.seen_seq: dict[str, tuple[str, int]] = {}
         self.online_times: dict[str, list[float]] = {}
         self.last_reply: dict[str, float] = {}
@@ -77,8 +85,9 @@ class Discovery(threading.Thread):
             self.ready.set()
             return
         sock.settimeout(0.5)
-        self.sock = sock
-        self.send_sock = self._open_send_sock(announce or bind, sock)
+        with self._send_lock:
+            self.sock = sock
+            self.send_sock = self._open_send_sock(announce or bind, sock)
         self.ready.set()
         dests = ", ".join(f"{h}:{p}" for h, p in self._destinations())
         ifname = self.net.iface.name if self.net and self.net.iface else "—"
@@ -100,7 +109,11 @@ class Discovery(threading.Thread):
             if time.time() >= next_beat:
                 self.announce("heartbeat", times=1)
                 next_beat = time.time() + interval + random.uniform(-jitter, jitter)
-        for item in (self.send_sock, sock):
+        with self._send_lock:
+            old_send, old_recv = self.send_sock, self.sock
+            self.send_sock = None
+            self.sock = None
+        for item in ([old_send] if old_send is old_recv else [old_send, old_recv]):
             if item is None:
                 continue
             try:
@@ -111,14 +124,16 @@ class Discovery(threading.Thread):
     def announce(self, kind: str, times: int = 1, reason: str | None = None):
         threading.Thread(target=self._send_many, args=(kind, times, reason), name="xlt-announce", daemon=True).start()
 
+    def send_now(self, kind: str, reason: str | None = None) -> None:
+        if self._send_kind_once(kind, reason):
+            self.log(f"发出 {kind}")
+
     def _send_many(self, kind: str, times: int, reason: str | None):
         for i in range(times):
             if self.stop.is_set() and kind != "offline":
                 return
-            packet = self._build(kind, reason)
-            if packet is None:
+            if not self._send_kind_once(kind, reason):
                 return
-            self.send_packet(packet)
             self.log(f"发出 {kind} 第 {i + 1}/{times} 次")
             if i + 1 < times:
                 time.sleep(random.uniform(0.3, 1.2))
@@ -141,15 +156,97 @@ class Discovery(threading.Thread):
             send.close()
             return recv_sock
 
-    def send_packet(self, packet: bytes, dests: list[tuple[str, int]] | None = None) -> None:
-        sock = self.send_sock or self.sock
-        if sock is None:
-            return
-        for dest in dests or self._destinations():
+    def rebind_sender(self, ip: str, net=None) -> bool:
+        """换 IP 或睡醒后重建广播发送口，并关掉绑在旧地址上的套接字。"""
+        with self._send_lock:
+            if net is not None:
+                self.net = net
+            recv_sock = self.sock
+            if recv_sock is None:
+                return False
+            new_sock = self._open_send_sock(ip, recv_sock)
+            old_sock = self.send_sock
+            self.send_sock = new_sock
+        if old_sock is not None and old_sock is not recv_sock and old_sock is not new_sock:
             try:
-                sock.sendto(packet, dest)
-            except OSError as exc:
-                self.log(f"广播发往 {dest[0]}:{dest[1]} 失败：{exc}")
+                old_sock.close()
+            except OSError:
+                pass
+        return True
+
+    def _recover_stale_sender(self, exc: OSError) -> None:
+        self.log(f"广播发送口地址失效（{exc}），尝试刷新网卡并重建发送口")
+        if self.on_ip_refresh is not None:
+            try:
+                self.on_ip_refresh()
+                return
+            except Exception as refresh_exc:
+                self.log(f"刷新网卡出错（将尝试直接重绑）：{refresh_exc}")
+        fresh = choose_lan()
+        ip = self.cfg.get("announce_ip") or self.cfg.get("bind_ip") or ""
+        if (
+            self.cfg.get("ip_auto", True)
+            and ip
+            and not ip.startswith("127.")
+            and fresh.ip
+            and not fresh.ip.startswith("127.")
+        ):
+            self.cfg["announce_ip"] = fresh.ip
+            self.cfg["bind_ip"] = fresh.ip
+            ip = fresh.ip
+        self.rebind_sender(ip, fresh)
+
+    def _send_once(self, packet: bytes, dests: list[tuple[str, int]], *, detect_stale: bool = True) -> OSError | None:
+        with self._send_lock:
+            sock = self.send_sock or self.sock
+            if sock is None:
+                return None
+            # 只有独立绑在局域网 IP 上的 send_sock 报 EADDRNOTAVAIL 才说明源地址已失效；
+            # 共用监听口（如 127.0.0.1 测试节点）向 255.255.255.255 发包在 macOS 也会报 Errno 49，不能跳过后续单播目标。
+            can_recover = bool(detect_stale and self.send_sock is not None and self.send_sock is not self.sock)
+            for dest in dests:
+                try:
+                    sock.sendto(packet, dest)
+                except OSError as exc:
+                    if can_recover and _is_stale_addr_error(exc):
+                        return exc
+                    self.log(f"广播发往 {dest[0]}:{dest[1]} 失败：{exc}")
+        return None
+
+    def _send_kind_once(self, kind: str, reason: str | None) -> bool:
+        packet = self._build(kind, reason)
+        if packet is None:
+            return False
+        stale_exc = self._send_once(packet, self._destinations(), detect_stale=True)
+        if stale_exc is None:
+            return True
+        if kind == "offline":
+            with self._send_lock:
+                recv_sock = self.sock
+                old_sock = self.send_sock
+                if recv_sock is not None:
+                    self.send_sock = recv_sock
+            if old_sock is not None and old_sock is not recv_sock:
+                try:
+                    old_sock.close()
+                except OSError:
+                    pass
+            self._send_once(packet, self._destinations(), detect_stale=False)
+            return True
+        self._recover_stale_sender(stale_exc)
+        fresh_packet = self._build(kind, reason)
+        if fresh_packet is None:
+            return False
+        self._send_once(fresh_packet, self._destinations(), detect_stale=False)
+        return True
+
+    def send_packet(self, packet: bytes, dests: list[tuple[str, int]] | None = None, *, allow_recover: bool = True) -> None:
+        targets = dests or self._destinations()
+        stale_exc = self._send_once(packet, targets, detect_stale=allow_recover)
+        if stale_exc is None:
+            return
+        self._recover_stale_sender(stale_exc)
+        self._send_once(packet, dests or self._destinations(), detect_stale=False)
 
     def _destinations(self) -> list[tuple[str, int]]:
         cfg = self.cfg

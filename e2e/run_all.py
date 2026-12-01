@@ -30,6 +30,7 @@ SUITE = [
     ("panel_stale_e2e", "开着的旧页面遇到升级后的通讯员：样式跟着更新，布局不乱"),
     ("panel_letter_e2e", "点开一封信：看正文、记已读、深链接、刷新不关掉"),
     ("netinfo_check", "网卡与广播地址选择"),
+    ("ip_change_e2e", "换 IP / Errno 49：自动重建广播发送口、同步配置与状态页"),
     ("outbox_e2e", "待送达：重启后继续重试，上线即补发"),
     ("receipts_e2e", "已送达 / 已读回执，旧版对方停在已送达"),
     ("doctor_e2e", "xlt doctor 自检"),

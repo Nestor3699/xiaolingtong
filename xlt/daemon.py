@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import signal
 import socket
 import ssl
 import sys
@@ -24,6 +26,9 @@ from xlt.panel import collect, render
 from xlt.power import start as start_power
 from xlt.netinfo import choose_lan, detect_lan_ip, format_doctor, is_loopback_ip, is_vpn_ip, unicast_targets
 from xlt.store import Home, load_config, load_directory, member_by_fp, save_config, update_config
+
+CLOCK_CHECK_S = 15.0
+WAKE_GAP_S = 45.0
 
 
 def detect_ip() -> str:
@@ -399,18 +404,35 @@ def serve(home: Home, args) -> int:
         cfg["ip_auto"] = False
     choice = choose_lan()
     lan_ip = choice.ip
+    local_ips = {item.ip for item in choice.all_ifaces if item.up and item.ip}
+    lan_valid = bool(lan_ip and not is_loopback_ip(lan_ip) and not is_vpn_ip(lan_ip))
     corrected = ""
+    stale_ip = ""
+
+    def _needs_lan_update(saved: str) -> bool:
+        if not saved or is_vpn_ip(saved):
+            return True
+        if lan_valid and not is_loopback_ip(saved) and saved not in local_ips:
+            return True
+        return False
+
     if explicit_bind:
         cfg["bind_ip"] = args.bind
-    elif cfg.get("ip_auto", True) and (not cfg.get("bind_ip") or is_vpn_ip(cfg.get("bind_ip") or "")):
-        if is_vpn_ip(cfg.get("bind_ip") or ""):
-            corrected = cfg["bind_ip"]
+    elif cfg.get("ip_auto", True) and _needs_lan_update(cfg.get("bind_ip") or ""):
+        old_bind = cfg.get("bind_ip") or ""
+        if is_vpn_ip(old_bind):
+            corrected = old_bind
+        elif old_bind and not is_loopback_ip(old_bind):
+            stale_ip = old_bind
         cfg["bind_ip"] = lan_ip
     if explicit_ip:
         cfg["announce_ip"] = args.ip
-    elif cfg.get("ip_auto", True) and (not cfg.get("announce_ip") or is_vpn_ip(cfg.get("announce_ip") or "")):
-        if is_vpn_ip(cfg.get("announce_ip") or "") and not corrected:
-            corrected = cfg.get("announce_ip") or ""
+    elif cfg.get("ip_auto", True) and _needs_lan_update(cfg.get("announce_ip") or ""):
+        old_ann = cfg.get("announce_ip") or ""
+        if is_vpn_ip(old_ann) and not corrected:
+            corrected = old_ann
+        elif old_ann and not is_loopback_ip(old_ann) and not stale_ip:
+            stale_ip = old_ann
         cfg["announce_ip"] = cfg.get("bind_ip") or lan_ip
     if not cfg.get("bind_ip"):
         cfg["bind_ip"] = cfg.get("announce_ip") or lan_ip
@@ -435,13 +457,15 @@ def serve(home: Home, args) -> int:
     save_config(home, cfg)
 
     runtime = read_json(home.root / "runtime.json", {})
-    if _pid_alive(runtime.get("pid")) and runtime.get("pid") != __import__("os").getpid():
+    if _pid_alive(runtime.get("pid")) and runtime.get("pid") != os.getpid():
         print(f"通讯员已经在运行（进程 {runtime.get('pid')}）。状态页 http://127.0.0.1:{runtime.get('panel_port')}", flush=True)
         return 1
 
     log = make_logger(home)
     if corrected:
         log(f"配置里的地址 {corrected} 像是 VPN，已改用办公室网卡 {lan_ip}")
+    if stale_ip and stale_ip != (cfg.get("announce_ip") or cfg.get("bind_ip")):
+        log(f"配置里的旧地址 {stale_ip} 已不在本机网卡上，已自动改用 {cfg.get('announce_ip') or cfg.get('bind_ip')}")
     log(format_doctor(choice, cfg, {
         "listen_ip": listen_ip,
         "unicast": unicast_targets(cfg, load_directory(home)),
@@ -451,8 +475,83 @@ def serve(home: Home, args) -> int:
     engine.stop_event = stop
     engine.executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="xlt")
     discovery_holder: dict = {}
+    net_lock = threading.Lock()
+    net_state = {
+        "ip": cfg.get("announce_ip") or cfg.get("bind_ip") or "",
+        "iface": choice.iface.name if choice.iface else "",
+        "broadcasts": list(choice.broadcasts),
+    }
+
+    def _update_runtime_network(new_bind: str, new_announce: str, fresh_choice) -> None:
+        rt = read_json(home.root / "runtime.json", {})
+        if rt.get("pid") != os.getpid():
+            return
+        rt["bind"] = new_bind
+        rt["announce_ip"] = new_announce
+        if fresh_choice is not None:
+            rt["iface"] = fresh_choice.iface.name if fresh_choice.iface else ""
+            rt["broadcasts"] = list(fresh_choice.broadcasts)
+        write_json(home.root / "runtime.json", rt)
+
+    def refresh_network(rebind_always: bool = False) -> bool:
+        disc_obj = discovery_holder.get("disc")
+        if disc_obj is None:
+            return False
+        with net_lock:
+            cur_bind = cfg.get("bind_ip") or ""
+            auto_allowed = bool(cfg.get("ip_auto", True) and not explicit_bind and not is_loopback_ip(cur_bind))
+            if not auto_allowed:
+                if rebind_always and not is_loopback_ip(cur_bind):
+                    disc_obj.rebind_sender(cfg.get("announce_ip") or cur_bind)
+                return False
+            fresh = choose_lan()
+            ip = fresh.ip
+            valid_lan = bool(ip and not is_loopback_ip(ip) and not is_vpn_ip(ip))
+            if not valid_lan:
+                if rebind_always:
+                    disc_obj.rebind_sender(cfg.get("announce_ip") or cur_bind)
+                return False
+            prev_ip = net_state["ip"]
+            new_iface = fresh.iface.name if fresh.iface else ""
+            new_bcasts = list(fresh.broadcasts)
+            ip_changed = bool(prev_ip and ip != prev_ip)
+            iface_changed = bool(new_iface and net_state["iface"] and new_iface != net_state["iface"])
+            bcast_changed = bool(new_bcasts != net_state["broadcasts"])
+            fallback_recover = bool(disc_obj.sock is not None and disc_obj.send_sock is disc_obj.sock)
+            if ip_changed or iface_changed or bcast_changed:
+                if ip_changed:
+                    log(f"IP 变化 {prev_ip} → {ip}，重建广播发送口并重新广播上线")
+                else:
+                    log(f"网卡或广播地址变化（{net_state['iface'] or '—'} → {new_iface or '—'}），重建广播发送口")
+                net_state["ip"] = ip
+                net_state["iface"] = new_iface
+                net_state["broadcasts"] = new_bcasts
+                if not explicit_ip:
+                    cfg["announce_ip"] = ip
+                    disc_obj.cfg["announce_ip"] = ip
+                if not explicit_bind:
+                    cfg["bind_ip"] = ip
+                    disc_obj.cfg["bind_ip"] = ip
+                update_config(home, bind_ip=cfg["bind_ip"], announce_ip=cfg["announce_ip"])
+                _update_runtime_network(cfg["bind_ip"], cfg.get("announce_ip") or cfg["bind_ip"], fresh)
+                disc_obj.rebind_sender(cfg.get("announce_ip") or cfg["bind_ip"], fresh)
+                return True
+            if rebind_always or fallback_recover:
+                disc_obj.rebind_sender(cfg.get("announce_ip") or cfg["bind_ip"], fresh)
+                if fallback_recover and disc_obj.send_sock is not disc_obj.sock:
+                    log(f"网卡恢复，广播发送口已重新绑到 {cfg.get('announce_ip') or cfg['bind_ip']}")
+                    return True
+            return False
+
+    def _on_wake():
+        disc_obj = discovery_holder.get("disc")
+        if disc_obj is None:
+            return
+        refresh_network(rebind_always=True)
+        disc_obj.announce("online", 3)
+
     note = start_power(
-        lambda: discovery_holder["disc"].announce("online", 3) if discovery_holder.get("disc") else None,
+        _on_wake,
         lambda: discovery_holder["disc"].send_now("offline", "sleep") if discovery_holder.get("disc") else None,
     )
     (home.root / "wake-note.txt").write_text(note + "\n", encoding="utf-8")
@@ -474,7 +573,13 @@ def serve(home: Home, args) -> int:
     def _on_peer(name):
         engine.executor.submit(engine.flush_member, name)
 
-    disc = Discovery(home, log, _on_peer, on_trust=peer.reload_trust)
+    disc = Discovery(
+        home,
+        log,
+        _on_peer,
+        on_trust=peer.reload_trust,
+        on_ip_refresh=lambda: refresh_network(rebind_always=True),
+    )
     discovery_holder["disc"] = disc
 
     def send_offline(reason: str):
@@ -485,17 +590,6 @@ def serve(home: Home, args) -> int:
             log(f"下线广播没发出去：{exc}")
 
     disc.send_offline = send_offline  # type: ignore[attr-defined]
-    # Discovery.announce 是异步的；退出时用同步的一发。
-    def _send_now(kind: str, reason: str | None = None):
-        packet = disc._build(kind, reason)
-        if packet:
-            disc.send_packet(packet)
-            log(f"发出 {kind}")
-
-    disc.send_now = _send_now  # type: ignore[attr-defined]
-
-    import os
-    import signal
 
     write_json(
         home.root / "runtime.json",
@@ -533,7 +627,6 @@ def serve(home: Home, args) -> int:
     scheduler = updater.Scheduler(home, log)
     last_house = 0.0
     last_clock = time.time()
-    announced_ip = cfg.get("announce_ip")
     try:
         while not stop.is_set():
             engine.drain_outbox()
@@ -545,25 +638,14 @@ def serve(home: Home, args) -> int:
             if now_s - last_house >= 2:
                 engine.housekeeping()
                 last_house = now_s
-            if now_s - last_clock >= 15:
+            if now_s - last_clock >= CLOCK_CHECK_S:
                 gap = now_s - last_clock
-                if gap > 45:
-                    log(f"时钟跳变 {int(gap)} 秒，当作刚睡醒，重新广播上线")
+                woke = gap > WAKE_GAP_S
+                if woke:
+                    log(f"时钟跳变 {int(gap)} 秒，当作刚睡醒，刷新网卡并重新广播上线")
+                changed = refresh_network(rebind_always=woke)
+                if woke or changed:
                     disc.announce("online", 3)
-                if cfg.get("ip_auto", True) and not explicit_bind and not is_loopback_ip(cfg.get("bind_ip") or ""):
-                    fresh = choose_lan()
-                    ip = fresh.ip
-                    if ip and ip != "127.0.0.1" and not is_vpn_ip(ip) and announced_ip and ip != announced_ip:
-                        log(f"IP 变化 {announced_ip} → {ip}，重新广播上线")
-                        announced_ip = ip
-                        cfg["announce_ip"] = ip
-                        if not explicit_bind:
-                            cfg["bind_ip"] = ip
-                        disc.cfg["announce_ip"] = ip
-                        disc.cfg["bind_ip"] = cfg["bind_ip"]
-                        disc.net = fresh
-                        update_config(home, bind_ip=cfg["bind_ip"], announce_ip=cfg["announce_ip"])
-                        disc.announce("online", 3)
                 last_clock = time.time()
             stop.wait(0.3)
     finally:
