@@ -237,7 +237,30 @@ def main() -> int:
         if "证书已替换" not in shown or fp_b not in shown or fp_c not in shown:
             raise Fail("xlt peers/status 没有显示替换警告和旧/新指纹:\n" + shown)
 
+        # 任意名单外新同事（如 xiaoming-linux / 小明）在局域网启动即可自动配对并互发信；非法中文机器名会被友好拦截
+        bad_init = xlt(WORK / "bad", "init", "--me", "小明-mac", "--owner", "小明")
+        if bad_init.returncode == 0 or "--owner" not in bad_init.stderr:
+            raise Fail("非法中文 --me 应当被拒绝并提示改写到 --owner: " + bad_init.stdout + bad_init.stderr)
+
+        d = WORK / "D"
+        r_d = xlt(d, "init", "--me", "xiaoming-linux", "--owner", "小明")
+        if r_d.returncode != 0:
+            raise Fail("新同事 D init 失败: " + r_d.stderr)
+        cfg_d = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        if cfg_d.get("person") != "xiaoming":
+            raise Fail(f"xiaoming-linux 未自动推导 person=xiaoming: {cfg_d}")
+        procs.append(Proc("D", serve_cmd(d, 47860, 47861, 47862, 47831)))
+        wait_member(a, "xiaoming-linux")
+        wait_member(d, "nes-mac")
+        to_new = xlt(a, "send", "--to", "xiaoming", "--type", "notify", "--subject", "欢迎", "--text", "欢迎新同事")
+        if json.loads(to_new.stdout or "{}").get("status") != "delivered":
+            raise Fail("发给名单外新同事 xiaoming 的信未送达: " + to_new.stdout + to_new.stderr)
+        from_new = xlt(d, "send", "--to", "nes", "--type", "notify", "--subject", "报到", "--text", "我是新来的小明")
+        if json.loads(from_new.stdout or "{}").get("status") != "delivered":
+            raise Fail("名单外新同事 xiaoming 发给 nes 的信未送达: " + from_new.stdout + from_new.stderr)
+
         print("ok: A 与 B 只做 init 即互发现，并交换 notify")
+        print("ok: 名单外新同事（xiaoming-linux / 小明）直接加入局域网即可自动配对并双向发信")
         print("ok: 自动登记只授予 ask/notify/reply，读文件被拒绝（NO_GRANT）")
         print("ok: C 冒用 B 的名字后，A 替换证书并记下「证书已替换」警告")
         return 0

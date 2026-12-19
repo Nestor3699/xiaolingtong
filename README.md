@@ -1,8 +1,8 @@
 # 小灵通通讯员（v0.1）
 
-小灵通是给同一间办公室里五台电脑用的局域网通讯员。每台电脑跑一个常驻小程序。它不是 AI，不花 token。它只做几件事：证明「我是这台电脑」、在局域网里找到同事、把信送到对方电脑。对方关机或睡眠，信先留在你自己的待发箱里，对方一上线就自动补发。
+小灵通是给同一局域网内同事电脑用的局域网通讯员（不限制固定人员名单，配对上即可通讯）。每台电脑跑一个常驻小程序。它不是 AI，不花 token。它只做几件事：证明「我是这台电脑」、在局域网里找到同事、把信送到对方电脑。对方关机或睡眠，信先留在你自己的待发箱里，对方一上线就自动补发。
 
-人只写收信人的名字（`nes` / `leo` / `runda` / `haonian` / `mario`）。交给对方哪个 AI，由对方自己的规则决定。
+人只写收信人的人名 id（可用 `xlt peers` 查看当前已配对的同事，例如 `nes` / `runda` / 新加入同事自定义的 id）。交给对方哪个 AI，由对方自己的规则决定。
 
 **给同事电脑上的 AI：** 请先读 [DEPLOY-AGENT.md](DEPLOY-AGENT.md)，按那份说明从上到下逐步安装，不要改命令、不要发明开关。默认会在局域网里自动发现同事，不必先交换证书。人自己看这份 README 即可。
 
@@ -39,7 +39,7 @@ Windows 上把 `python3` 换成 `py -3`，目录是 `%USERPROFILE%\.xlt`。
 xlt trust --name haonian-win --person haonian --owner 浩年 --os windows --crt haonian-win.crt --primary
 ```
 
-五个人的机器名见 `examples/xlt-directory.example.yaml`。那个文件里的指纹是空的，不能直接当真正的名单。
+名单文件结构参考 `examples/xlt-directory.example.yaml`（仅作格式样例，指纹为空，实际名单由局域网自动发现或 `xlt trust` 生成，不限人数）。
 
 ## 发信、收信
 
@@ -146,7 +146,7 @@ launchctl kickstart -k gui/$(id -u)/com.xiaolingtong.gateway
 
 ## Windows：专用网络、防火墙、登录自启
 
-浩年、博洋两台。办公室网络必须是「专用网络」，不然别人连不进来，也收不到上线广播。路由器重启后 Windows 有时会把它改回「公用」，连不上时先看这个。
+办公室网络必须是「专用网络」，不然别人连不进来，也收不到上线广播。路由器重启后 Windows 有时会把它改回「公用」，连不上时先看这个。
 
 管理员 PowerShell 可以参考 `install/windows-startup.ps1`（放行 TCP 47800、UDP 47801，只限专用网络、只限本子网，并建一个登录时启动的任务）。第一次弹出防火墙提示时，只勾「专用网络」。
 

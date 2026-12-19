@@ -15,6 +15,7 @@ from xlt.store import (
     person_from_machine,
     save_cache,
     trust_member,
+    validate_id,
 )
 
 ALLOWED_OS = {"macos", "windows", "linux"}
@@ -72,9 +73,12 @@ def admit_from_broadcast(home: Home, msg: dict, ip: str, log) -> str | None:
     只会调用 ensure_letter_grant（ask / notify / reply，含这些信上的附件）。
     广播里的 ai_tools、permissions、grants 等字段一律不产生额外授权。
     """
-    name = str(msg.get("name") or "")
+    name = str(msg.get("name") or "").strip()
     cfg = load_config(home)
     if not name or name == cfg.get("me"):
+        return None
+    if validate_id(name, "广播机器名"):
+        log(f"自动登记跳过：广播里的机器名格式不合法（{name!r}）")
         return None
     claimed = str(msg.get("cert_sha256") or "")
     port = int(msg.get("port") or 47800)
@@ -100,6 +104,9 @@ def admit_from_broadcast(home: Home, msg: dict, ip: str, log) -> str | None:
         return "updated"
 
     person = str(msg.get("person") or "").strip() or person_from_machine(name)
+    if validate_id(person, "广播人名 id"):
+        log(f"自动登记跳过 {name}：广播里的人名 id 格式不合法（{person!r}）")
+        return None
     owner = str(msg.get("owner") or "").strip() or person
     system = str(msg.get("os") or "").strip().lower()
     if system not in ALLOWED_OS:

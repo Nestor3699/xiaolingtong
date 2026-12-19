@@ -32,6 +32,7 @@ from xlt.store import (
     save_routes,
     save_windows,
     trust_member,
+    validate_id,
 )
 from xlt.yamlutil import dumps
 
@@ -42,9 +43,9 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     init = sub.add_parser("init", help="生成本机证书并打印指纹")
-    init.add_argument("--me", required=True, help="机器名，如 nes-mac")
-    init.add_argument("--person", help="人名 id，如 nes。不写就从机器名去掉 -mac/-win")
-    init.add_argument("--owner", default="", help="给人看的名字，如 Nes")
+    init.add_argument("--me", required=True, help="机器名，如 xiaoming-mac（字母、数字、连字符）")
+    init.add_argument("--person", help="人名 id，如 xiaoming。不写就从机器名去掉 -mac/-win/-linux")
+    init.add_argument("--owner", default="", help="给人看的显示名，如 小明")
     init.add_argument("--no-auto-trust", action="store_true", help="关闭局域网自动登记，恢复为手工 xlt trust")
     init.set_defaults(func=cmd_init)
 
@@ -184,6 +185,11 @@ def main(argv=None) -> int:
 
 def cmd_init(home: Home, args) -> int:
     person = args.person or person_from_machine(args.me)
+    for val, label in ((args.me, "机器名（--me）"), (person, "人名 id（--person）")):
+        err = validate_id(val, label)
+        if err:
+            print(err, file=sys.stderr)
+            return 1
     owner = args.owner or person
     if (home.tls / f"{args.me}.key").exists():
         print(f"已经有证书 {home.tls / (args.me + '.key')}。不想覆盖，所以停下来。", file=sys.stderr)
@@ -207,8 +213,13 @@ def cmd_init(home: Home, args) -> int:
 
 
 def cmd_trust(home: Home, args) -> int:
-    home.ensure()
     person = args.person or person_from_machine(args.name)
+    for val, label in ((args.name, "机器名（--name）"), (person, "人名 id（--person）")):
+        err = validate_id(val, label)
+        if err:
+            print(err, file=sys.stderr)
+            return 1
+    home.ensure()
     owner = args.owner or person
     fp = trust_member(
         home,

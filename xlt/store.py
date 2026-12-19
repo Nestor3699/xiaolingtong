@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from xlt.crypto import fingerprint_cert, load_cert
 from xlt.yamlutil import dumps, loads
 
 AI_TOOLS = ["claude-code", "deepseek-harness", "codex", "grok-bot", "pi"]
+VALID_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
 
 POLICY_TEMPLATE = """\
 # 只有本机主人能改。没写允许的，一律拒绝。
@@ -154,9 +156,22 @@ def update_config(home: Home, **changes) -> dict:
     return cfg
 
 
+def validate_id(value: str, label: str = "编号") -> str | None:
+    """机器名与人名 id 只允许 ASCII 字母、数字和连字符，确保兼容所有通道的 msg_id 校验与文件名安全。"""
+    text = (value or "").strip()
+    if not text:
+        return f"{label}不能为空。"
+    if not VALID_ID_RE.match(text):
+        return (
+            f"{label}「{value}」格式不对：请以英文字母或数字开头，只使用英文字母、数字和连字符“-”（长度 1~63，"
+            "例如 xiaoming-mac / xiaoming）；中文称呼请写在 --owner 里。"
+        )
+    return None
+
+
 def person_from_machine(name: str) -> str:
-    for suffix in ("-mac", "-win"):
-        if name.endswith(suffix):
+    for suffix in ("-mac", "-win", "-linux"):
+        if name.endswith(suffix) and len(name) > len(suffix):
             return name[: -len(suffix)]
     return name
 

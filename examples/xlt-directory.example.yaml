@@ -1,5 +1,6 @@
-# 成员名单样例。指纹还是空的，不要直接拿去当真名单。
-# 每人在自己电脑上 xlt init，把打印出来的指纹和 .crt 发到团队群，双方都做 xlt trust。
+# 成员名单格式样例（不限制固定人员名单，指纹为空，不要直接拿去当真名单）。
+# 默认开启 auto_trust：同一局域网内各自执行 xlt init 并启动 xlt serve 后会自动发现并写入 ~/.xlt/xlt-directory.yaml。
+# 关闭 auto_trust 时才需手工交换 .crt 证书并双向执行 xlt trust。
 version: 1
 agents:
   - name: nes-mac
